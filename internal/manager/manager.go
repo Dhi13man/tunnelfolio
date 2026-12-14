@@ -374,14 +374,13 @@ func (m *Manager) Connect(ctx context.Context, id string) error {
 		return nil
 	}
 	if m.policy != nil {
-		r, err := m.store.Routing(target)
+		plan, err := m.prepareRoute(ctx, target)
 		if err != nil {
 			return err
 		}
-		if r.Full() || target.Protocol == profiles.ProtocolOpenVPN {
-			if _, err = bypasses(); err != nil {
-				return err
-			}
+		m.policy.prepared = map[string]preparedRoute{id: plan}
+		defer func() { m.policy.prepared = nil }()
+		if plan.data != nil || m.policy.Owner != "" {
 			if err = m.policy.preflight(ctx); err != nil {
 				return err
 			}
@@ -406,6 +405,13 @@ func (m *Manager) Connect(ctx context.Context, id string) error {
 			return ErrManagedStateConflict
 		}
 		previous = &profile
+		if m.policy != nil {
+			rollback, err := m.prepareRoute(ctx, profile)
+			if err != nil {
+				return err
+			}
+			m.policy.prepared[profile.ID] = rollback
+		}
 		if err := m.stop(ctx, profile); err != nil {
 			m.setFailure(networkTruthUncertain, profile.ID, "", "The active tunnel could not be proved stopped.")
 			return errors.Join(ErrManagedStateConflict, ErrTransitionFailed, err)
@@ -423,6 +429,10 @@ func (m *Manager) Connect(ctx context.Context, id string) error {
 				m.setFailure(networkTruthUncertain, target.ID, "", "The new tunnel failed and the previous tunnel could not be restored safely.")
 				return errors.Join(ErrManagedStateConflict, ErrTransitionFailed, err, restoreErr, reconcileErr)
 			}
+			if releaseErr := m.policy.commit(ctx); releaseErr != nil {
+				m.setFailure(networkTruthUncertain, previous.ID, "", "Routing recovery failed.")
+				return errors.Join(err, releaseErr)
+			}
 			m.setLifecycle("active", previous.ID, "The new tunnel failed; the previous tunnel was restored.")
 		} else {
 			m.setLifecycle("failed", target.ID, "The tunnel could not be started.")
@@ -431,6 +441,10 @@ func (m *Manager) Connect(ctx context.Context, id string) error {
 	}
 	if _, err := m.store.SetConnection(target.ID, m.now().Unix(), true); err != nil {
 		return m.recoverPersistenceFailure(target, previous, err)
+	}
+	if err := m.policy.commit(ctx); err != nil {
+		m.setFailure(networkTruthUncertain, target.ID, "", "Could not release routing guard.")
+		return err
 	}
 	m.setLifecycle("active", target.ID, "")
 	return nil
@@ -589,6 +603,10 @@ func (m *Manager) ReconcileStartup(ctx context.Context) {
 		}
 		truth := recoveryTruth(stopErr, nil, repairErr, reconcileErr)
 		m.setFailure(truth, target.ID, "The restored tunnel could not be recorded durably.", "Startup restoration could not be compensated safely.")
+		return
+	}
+	if err := m.policy.commit(ctx); err != nil {
+		m.setFailure(networkTruthUncertain, target.ID, "", "Could not release routing guard.")
 		return
 	}
 	m.setLifecycle("active", target.ID, "")
@@ -756,6 +774,11 @@ func (m *Manager) recoverPersistenceFailure(target profiles.Profile, previous *p
 			}
 			return 0
 		}(), false)
+	}
+	if actual != "" && repairErr == nil && reconcileErr == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), m.timeout)
+		defer cancel()
+		restoreErr = m.policy.commit(ctx)
 	}
 	truth := recoveryTruth(cleanupErr, restoreErr, repairErr, reconcileErr)
 	if truth == networkTruthKnown && actual != "" {

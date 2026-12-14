@@ -3,6 +3,7 @@ package manager
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -24,16 +26,19 @@ const validMark = "/proc/sys/net/ipv4/conf/all/src_valid_mark"
 var families = []string{"-4", "-6"}
 
 type policyRecord struct {
-	Boot, Owner, Profile, Device   string
-	Index                          int
-	UIDs                           []uint32
-	Routes                         []netip.Prefix
-	RestoreMark, Tailnet, Admitted bool
+	Boot, Owner, Profile, Device string
+	Index                        int
+	UIDs                         []uint32
+	Routes                       []netip.Prefix
+	RestoreMark, Admitted        bool
+	GuardHash                    string
 }
 
 type Policy struct {
-	path string
-	run  tunnel.CommandRunner
+	path     string
+	run      tunnel.CommandRunner
+	tailnet  map[string]bool
+	prepared map[string]preparedRoute
 	policyRecord
 }
 
@@ -48,6 +53,11 @@ func OpenPolicy(dir string) (*Policy, error) {
 		return nil, err
 	}
 	if p.Boot != string(boot) {
+		if p.Boot != "" {
+			if removeErr := os.Remove(p.path); removeErr != nil && !securefs.IsNotExist(removeErr) {
+				return nil, removeErr
+			}
+		}
 		p.policyRecord = policyRecord{Boot: string(boot)}
 	}
 	return p, nil
@@ -150,16 +160,40 @@ func (p *Policy) inspect(ctx context.Context, family string, complete bool) ([]i
 	}
 	if len(native) == 0 {
 		table, err := p.command(ctx, "ip", family+" route show table 52")
-		if err != nil || strings.Contains(table, "default") {
+		dns := "100.100.100.100"
+		if family == "-6" {
+			dns = "fd7a:115c:a1e0::53"
+		}
+		if err != nil || strings.Contains(table, "default") || !strings.Contains(table, dns+" dev tailscale0") {
 			return nil, errors.New("unsafe tailnet table")
 		}
-		p.Tailnet = true
+		p.tailnet[family] = true
 	}
 	return owned, nil
 }
 
+// nft renders interface indices as names until the device disappears.
+// Normalize only index selectors, never name selectors, before comparison.
+var indexSelector = regexp.MustCompile(`\b[io]if (?:!= )?"[^"]+"`)
+
+func (p *Policy) firewallHash(ctx context.Context) (string, error) {
+	raw, err := p.run.Run(ctx, "nft", "-a", "-n", "list", "table", "inet", "tunnelfolio")
+	if err != nil || p.Owner == "" || !strings.Contains(string(raw), "chain "+p.Owner+" {") {
+		return "", errors.New("unknown firewall ownership")
+	}
+	normalized := indexSelector.ReplaceAllStringFunc(string(raw), func(match string) string {
+		selector, name, _ := strings.Cut(match, "\"")
+		link, e := net.InterfaceByName(strings.TrimSuffix(name, "\""))
+		if e != nil {
+			return match
+		}
+		return selector + strconv.Itoa(link.Index)
+	})
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(normalized))), nil
+}
+
 func (p *Policy) preflight(ctx context.Context) error {
-	p.Tailnet = false
+	p.tailnet = make(map[string]bool)
 	if p.run == nil {
 		r, err := tunnel.NewExecRunner("ip", "nft")
 		if err != nil {
@@ -173,8 +207,8 @@ func (p *Policy) preflight(ctx context.Context) error {
 	}
 	exists := slices.Contains(strings.Split(tables, "\n"), "table inet tunnelfolio")
 	if exists {
-		t, err := p.command(ctx, "nft", "list table inet tunnelfolio")
-		if err != nil || p.Owner == "" || !strings.Contains(t, "chain "+p.Owner+" {") {
+		hash, err := p.firewallHash(ctx)
+		if err != nil || hash != p.GuardHash {
 			return errors.New("foreign firewall table")
 		}
 	} else if p.Index != 0 {
@@ -204,8 +238,8 @@ func (p *Policy) guard(ctx context.Context, index int) error {
 		return err
 	}
 	if slices.Contains(strings.Split(tables, "\n"), "table inet tunnelfolio") {
-		t, err := p.command(ctx, "nft", "list table inet tunnelfolio")
-		if err != nil || !strings.Contains(t, "chain "+p.Owner+" {") {
+		hash, err := p.firewallHash(ctx)
+		if err != nil || hash != p.GuardHash {
 			return errors.New("firewall ownership changed")
 		}
 		b.WriteString("delete table inet tunnelfolio\n")
@@ -223,8 +257,18 @@ add rule inet tunnelfolio out udp sport 68 udp dport 67 accept
 add rule inet tunnelfolio out udp sport 546 udp dport 547 accept
 add rule inet tunnelfolio out icmpv6 type { nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert } accept
 `)
-	if p.Tailnet {
-		b.WriteString("add rule inet tunnelfolio out meta mark & 0xff0000 == 0x80000 accept\n")
+	for _, family := range families {
+		if !p.tailnet[family] {
+			continue
+		}
+		proto, network := "ip", "100.64.0.0/10"
+		if family == "-6" {
+			proto, network = "ip6", "fd7a:115c:a1e0::/48"
+		}
+		fmt.Fprintf(&b, "add rule inet tunnelfolio out meta nfproto %s meta mark & 0xff0000 == 0x80000 accept\n", map[string]string{"ip": "ipv4", "ip6": "ipv6"}[proto])
+		for _, chain := range []string{"out", "transit"} {
+			fmt.Fprintf(&b, "add rule inet tunnelfolio %s oifname \"tailscale0\" %s daddr %s accept\n", chain, proto, network)
+		}
 	}
 	for _, uid := range p.UIDs {
 		fmt.Fprintf(&b, "add rule inet tunnelfolio out meta skuid %d accept\n", uid)
@@ -234,7 +278,7 @@ add rule inet tunnelfolio out icmpv6 type { nd-router-solicit, nd-neighbor-solic
 		return err
 	}
 	for _, link := range links {
-		if link.Flags&net.FlagUp == 0 || link.Index == index || link.Name == p.Device {
+		if link.Name == "tailscale0" || link.Flags&net.FlagUp == 0 || link.Index == index || link.Name == p.Device {
 			continue
 		}
 		addresses, err := link.Addrs()
@@ -259,9 +303,7 @@ add rule inet tunnelfolio out icmpv6 type { nd-router-solicit, nd-neighbor-solic
 		}
 	}
 	for _, chain := range []string{"out", "transit"} {
-		if p.Tailnet {
-			fmt.Fprintf(&b, "add rule inet tunnelfolio %s oifname \"tailscale0\" accept\n", chain)
-		}
+
 		if index != 0 {
 			fmt.Fprintf(&b, "add rule inet tunnelfolio %s meta oif %d accept\n", chain, index)
 		}
@@ -288,8 +330,14 @@ add rule inet tunnelfolio out icmpv6 type { nd-router-solicit, nd-neighbor-solic
 			fmt.Fprintf(&b, "add rule inet tunnelfolio rawin meta iif != %d %s daddr %s fib saddr type != local drop\n", index, proto, prefix.Addr())
 		}
 	}
-	_, err = p.command(ctx, "nft", b.String())
-	return err
+	if _, err = p.command(ctx, "nft", b.String()); err != nil {
+		return err
+	}
+	p.GuardHash, err = p.firewallHash(ctx)
+	if err != nil {
+		return err
+	}
+	return p.save()
 }
 
 func (p *Policy) closeGate(ctx context.Context) error {
@@ -341,6 +389,9 @@ func (p *Policy) release(ctx context.Context) error {
 		if err := os.WriteFile(validMark, []byte("0"), 0600); err != nil {
 			return err
 		}
+	}
+	if hash, err := p.firewallHash(ctx); err != nil || hash != p.GuardHash {
+		return errors.New("firewall ownership changed")
 	}
 	if _, err := p.command(ctx, "nft", "delete table inet tunnelfolio"); err != nil {
 		return err
@@ -521,6 +572,42 @@ func rewriteWire(ctx context.Context, path string, up bool) error {
 	return os.WriteFile(path, data, 0600)
 }
 
+type preparedRoute struct {
+	data []byte
+	ids  []uint32
+}
+
+func (m *Manager) prepareRoute(ctx context.Context, profile profiles.Profile) (preparedRoute, error) {
+	r, err := m.store.Routing(profile)
+	if err != nil {
+		return preparedRoute{}, err
+	}
+	if profile.Protocol != profiles.ProtocolOpenVPN && !r.Full() {
+		return preparedRoute{}, nil
+	}
+	ids, err := bypasses()
+	if err != nil {
+		return preparedRoute{}, err
+	}
+	data, err := m.store.VerifiedData(profile)
+	if err != nil {
+		return preparedRoute{}, err
+	}
+	if profile.Protocol == profiles.ProtocolOpenVPN {
+		data, err = profiles.OpenExecution(ctx, data)
+	} else {
+		data, err = profiles.WireExecution(ctx, data, true)
+	}
+	return preparedRoute{data, ids}, err
+}
+
+func (p *Policy) commit(ctx context.Context) error {
+	if p == nil || p.Admitted {
+		return nil
+	}
+	return p.release(ctx)
+}
+
 func (m *Manager) activate(ctx context.Context, backend tunnel.Backend, profile profiles.Profile, path string) error {
 	runtime := runtimeProfileAt(profile, path)
 	p := m.policy
@@ -533,26 +620,17 @@ func (m *Manager) activate(ctx context.Context, backend tunnel.Backend, profile 
 	}
 	ovpn := profile.Protocol == profiles.ProtocolOpenVPN
 	if ovpn || r.Full() {
-		ids, err := bypasses()
-		if err != nil {
-			return err
-		}
-		if ovpn {
-			data, err := os.ReadFile(path)
+		prepared, ok := p.prepared[profile.ID]
+		if !ok {
+			prepared, err = m.prepareRoute(ctx, profile)
 			if err != nil {
 				return err
 			}
-			data, err = profiles.OpenExecution(ctx, data)
-			if err != nil {
-				return err
-			}
-			if err = os.WriteFile(path, data, 0600); err != nil {
-				return err
-			}
-		} else if err = rewriteWire(ctx, path, true); err != nil {
+		}
+		if err = os.WriteFile(path, prepared.data, 0600); err != nil {
 			return err
 		}
-		if err = p.stage(ctx, profile.ID, ids); err != nil {
+		if err = p.stage(ctx, profile.ID, prepared.ids); err != nil {
 			return err
 		}
 	}
@@ -580,9 +658,7 @@ func (m *Manager) activate(ctx context.Context, backend tunnel.Backend, profile 
 					}
 				}
 			}
-			if err == nil {
-				err = p.release(ctx)
-			}
+
 		}
 	}
 	if err != nil {

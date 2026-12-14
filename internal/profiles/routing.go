@@ -16,6 +16,8 @@ type Routing struct {
 	Pull     bool
 }
 
+func (s *Store) VerifiedData(p Profile) ([]byte, error) { return s.readValidatedObject(p) }
+
 func (s *Store) Routing(p Profile) (Routing, error) {
 	data, err := s.readValidatedObject(p)
 	if err != nil {

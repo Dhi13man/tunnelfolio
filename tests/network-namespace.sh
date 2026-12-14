@@ -5,7 +5,7 @@ set -eu
 	echo "network namespace test must run as root" >&2
 	exit 1
 }
-for command in go ip nft ping setpriv wg wg-quick openvpn openssl curl jq pgrep sed; do
+for command in go ip nft ping setpriv python3 wg wg-quick openvpn openssl curl jq pgrep sed; do
 	command -v "$command" >/dev/null 2>&1 || {
 		echo "missing test command: $command" >&2
 		exit 1
@@ -21,6 +21,7 @@ namespace=tunnelfolio-ci-$$
 fixture=/run/$namespace
 binary=/tmp/$namespace
 netns_config=/etc/netns/$namespace
+probes=
 created_config=false
 manager_pid=
 openvpn_server_pid=
@@ -42,6 +43,7 @@ wireguard_quick_path() {
 
 cleanup() {
 	status=$?
+	for pid in $probes; do kill "$pid" 2>/dev/null || true; done
 	if [ "$status" -ne 0 ]; then
 		for log in "$fixture/server.log" "$fixture/openvpn-server.log"; do
 			if [ -f "$log" ]; then
@@ -234,6 +236,7 @@ client ping -c 1 -W 1 203.0.113.10 >/dev/null
 ns ip link add tailscale0 type dummy
 ns ip link set tailscale0 up
 ns ip route add table 52 100.100.100.100 dev tailscale0
+ns ip -6 route add table 52 fd7a:115c:a1e0::53 dev tailscale0
 ns ip -6 route add table 52 fd7a:115c:a1e0::/48 dev tailscale0
 for family in -4 -6; do
 	ns ip "$family" rule add pref 5210 fwmark 0x80000/0xff0000 lookup main
@@ -480,8 +483,37 @@ ns ip -6 rule add pref 10102 lookup main
 if request POST /api/connect "{\"profile\":\"$full_id\"}" >/dev/null 2>&1; then exit 1; fi
 ns ip -6 rule del pref 10102 lookup main
 { ns ip -4 rule; ns ip -6 rule; } > "$fixture/original"
+# Count plaintext at the receiver, including packets whose replies never arrive.
+wan nft add table inet probe
+wan nft 'add chain inet probe incoming { type filter hook input priority filter; }'
+wan nft add rule inet probe incoming udp dport 41515 counter
+cat > "$fixture/stream.py" <<'PYTHON'
+import socket, sys, time
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+if len(sys.argv) > 1:
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, b'uplink')
+s.connect(('203.0.113.10', 41515))
+while True:
+    try:
+        s.send(b'test')
+    except OSError:
+        pass
+    time.sleep(.01)
+PYTHON
+for mode in existing bound forwarded; do
+	case "$mode" in
+	existing) ip netns exec "$namespace" python3 "$fixture/stream.py" & ;;
+	bound) ip netns exec "$namespace" python3 "$fixture/stream.py" bound & ;;
+	forwarded) ip netns exec "$namespace-client" python3 "$fixture/stream.py" & ;;
+	esac
+	probes="$probes $!"
+done
+packets() { wan nft list chain inet probe incoming | awk '/counter packets/ {print $6}'; }
+sleep 0.4
+test "$(packets)" -gt 0
 for cycle in 1 2 3; do
 	request POST /api/connect "{\"profile\":\"$full_id\"}" > "$fixture/connect-full.json"
+	before=$(packets)
 	{ ns ip -4 rule; ns ip -6 rule; } > "$fixture/rules-$cycle"
 	cmp "$fixture/rules-1" "$fixture/rules-$cycle"
 	for account in bin daemon; do
@@ -501,6 +533,14 @@ for cycle in 1 2 3; do
 		wait_for_lifecycle "$fixture/status-full-restarted.json" active
 	fi
 	ns ip route add 203.0.113.10 via 192.0.2.254
+	if [ "$cycle" = 2 ]; then
+		printf 'root\n' > "$netns_config/tunnelfolio/bypass.conf"
+		if request POST /api/connect "{\"profile\":\"$openvpn_id\"}" >/dev/null 2>&1; then exit 1; fi
+		ns ip link show "$full_dev" >/dev/null
+		printf 'daemon\nbin\n' > "$netns_config/tunnelfolio/bypass.conf"
+		request POST /api/connect "{\"profile\":\"$openvpn_id\"}" > "$fixture/switch-full-openvpn.json"
+		request POST /api/connect "{\"profile\":\"$full_id\"}" > "$fixture/switch-full-wireguard.json"
+	fi
 	if ns ping -c 1 -W 1 203.0.113.10 >/dev/null; then echo 'physical leak' >&2; exit 1; fi
 	if client ping -c 1 -W 1 203.0.113.10 >/dev/null; then echo 'forward leak' >&2; exit 1; fi
 	ns ip route del 203.0.113.10
@@ -511,12 +551,16 @@ for cycle in 1 2 3; do
 		if ns ip route get 203.0.113.10 2>/dev/null; then exit 1; fi
 		ns ip route get 203.0.113.10 uid "$(id -u bin)" | grep -F 'dev uplink'
 	fi
+	for pid in $probes; do kill -0 "$pid"; done
+	test "$(packets)" = "$before"
 	request POST /api/disconnect > "$fixture/disconnect-full.json"
 	{ ns ip -4 rule; ns ip -6 rule; } > "$fixture/restored"
 	cmp "$fixture/original" "$fixture/restored"
 	if ns nft list table inet tunnelfolio 2>/dev/null; then exit 1; fi
 	ns ping -c 1 -W 1 203.0.113.10 >/dev/null
 done
+for pid in $probes; do kill "$pid"; wait "$pid" 2>/dev/null || true; done
+probes=
 
 request POST /api/connect "{\"profile\":\"$wireguard_id\"}" > "$fixture/connect-wg.json"
 ip netns exec "$namespace" ip link show "$wireguard_identifier" >/dev/null
