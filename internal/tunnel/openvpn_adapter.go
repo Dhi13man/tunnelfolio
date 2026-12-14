@@ -128,3 +128,13 @@ func (a *OpenVPNAdapter) unexpectedExit(cleanupProved bool) {
 		handler(UnexpectedExit{ProfileID: profile.ID, ExecutionPath: profile.Path, CleanupProved: cleanupProved})
 	}
 }
+
+func (a *OpenVPNAdapter) Negotiation() (string, string, error) {
+	a.backend.mu.Lock()
+	defer a.backend.mu.Unlock()
+	proc := a.backend.proc
+	if proc == nil || !channelClosed(proc.ready) || channelClosed(proc.done) {
+		return "", "", ErrObservationFailed
+	}
+	return proc.device, proc.push, nil
+}

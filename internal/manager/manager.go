@@ -70,6 +70,7 @@ type RemoveResult struct {
 }
 
 type Options struct {
+	Policy   *Policy
 	Store    *profiles.Store
 	Backends map[string]tunnel.Backend
 	ReadOnly bool
@@ -90,6 +91,7 @@ const (
 )
 
 type Manager struct {
+	policy   *Policy
 	store    *profiles.Store
 	backends map[string]tunnel.Backend
 	readOnly bool
@@ -117,7 +119,7 @@ func New(options Options) (*Manager, error) {
 		options.Timeout = tunnel.DefaultTimeout
 	}
 	manager := &Manager{
-		store: options.Store, backends: make(map[string]tunnel.Backend, len(options.Backends)),
+		policy: options.Policy, store: options.Store, backends: make(map[string]tunnel.Backend, len(options.Backends)),
 		readOnly: options.ReadOnly, now: options.Now, timeout: options.Timeout,
 		gate: make(chan struct{}, 1), lifecycle: "disconnected", executions: make(map[string][]executionCopy),
 	}
@@ -269,6 +271,16 @@ func (m *Manager) Status(ctx context.Context) Status {
 		return status
 	}
 	if len(active) == 0 {
+		if m.policy != nil && m.tryAcquire() {
+			guarded := m.policy.Owner != ""
+			m.release()
+			if guarded {
+				status.Lifecycle = "failed"
+				status.LastError = "Tunnel unavailable. Routing protection remains in place."
+				status.CanDisconnect = true
+				return status
+			}
+		}
 		if lifecycle == "failed" {
 			status.Lifecycle = lifecycle
 			status.LastError = lastError
@@ -276,6 +288,16 @@ func (m *Manager) Status(ctx context.Context) Status {
 		return status
 	}
 	profile, found := manifest.Profile(active[0].ProfileID)
+	if found && m.policy != nil && m.tryAcquire() {
+		err := m.verifyActive(ctx, profile)
+		m.release()
+		if err != nil {
+			status.Lifecycle = "state_conflict"
+			status.CanDisconnect = true
+			status.LastError = "Active routing policy could not be verified."
+			return status
+		}
+	}
 	if !found {
 		status.Lifecycle = "state_conflict"
 		status.LastError = "An active tunnel no longer has a library record."
@@ -339,6 +361,9 @@ func (m *Manager) Connect(ctx context.Context, id string) error {
 		return errors.Join(ErrManagedStateConflict, err)
 	}
 	if len(active) == 1 && active[0].ProfileID == id {
+		if err := m.verifyActive(ctx, target); err != nil {
+			return err
+		}
 		if _, err := m.store.SetConnection(id, m.now().Unix(), true); err != nil {
 			if reconcileErr := m.reconcileConnection(id, m.now().Unix()); reconcileErr != nil {
 				m.setFailure(networkTruthUncertain, id, "", "The active tunnel could not be recorded durably.")
@@ -347,6 +372,20 @@ func (m *Manager) Connect(ctx context.Context, id string) error {
 		}
 		m.setLifecycle("active", id, "")
 		return nil
+	}
+	if m.policy != nil {
+		r, err := m.store.Routing(target)
+		if err != nil {
+			return err
+		}
+		if r.Full() || target.Protocol == profiles.ProtocolOpenVPN {
+			if _, err = bypasses(); err != nil {
+				return err
+			}
+			if err = m.policy.preflight(ctx); err != nil {
+				return err
+			}
+		}
 	}
 	state := "starting"
 	if len(active) == 1 {
@@ -449,6 +488,10 @@ func (m *Manager) Disconnect(ctx context.Context) error {
 			return errors.Join(ErrManagedStateConflict, err, retryErr)
 		}
 	}
+	if err := m.policy.release(ctx); err != nil {
+		m.setFailure(networkTruthUncertain, "", "", "Routing cleanup failed.")
+		return err
+	}
 	m.setLifecycle("disconnected", "", "")
 	return nil
 }
@@ -497,6 +540,11 @@ func (m *Manager) ReconcileStartup(ctx context.Context) {
 	}
 	if len(active) == 1 {
 		if active[0].ProfileID == manifest.DesiredProfile {
+			profile, _ := manifest.Profile(active[0].ProfileID)
+			if err := m.verifyActive(ctx, profile); err != nil {
+				m.setFailure(networkTruthUncertain, profile.ID, "", "Active routing policy could not be verified.")
+				return
+			}
 			m.setLifecycle("active", active[0].ProfileID, "")
 		} else {
 			m.setLifecycle("state_conflict", active[0].ProfileID, "The active tunnel differs from the desired profile.")
@@ -641,7 +689,7 @@ func (m *Manager) start(ctx context.Context, profile profiles.Profile) error {
 	if err != nil {
 		return err
 	}
-	if err := backend.Start(operationCtx, runtimeProfileAt(verified, path)); err != nil {
+	if err := m.activate(operationCtx, backend, verified, path); err != nil {
 		cleanupErr := cleanup()
 		if cleanupErr != nil {
 			m.addExecution(profile.ID, executionCopy{path: path, cleanup: cleanup})
@@ -664,7 +712,17 @@ func (m *Manager) stop(ctx context.Context, profile profiles.Profile) error {
 	if err != nil {
 		return err
 	}
-	stopErr := backend.Stop(operationCtx, runtimeProfileAt(verified, path))
+	stopErr := m.policy.closeGate(operationCtx)
+	if stopErr == nil && m.policy != nil && verified.Protocol == profiles.ProtocolWireGuard {
+		var r profiles.Routing
+		r, stopErr = m.store.Routing(verified)
+		if stopErr == nil && r.Full() {
+			stopErr = rewriteWire(operationCtx, path, false)
+		}
+	}
+	if stopErr == nil {
+		stopErr = backend.Stop(operationCtx, runtimeProfileAt(verified, path))
+	}
 	cleanupErr := cleanup()
 	if cleanupErr != nil {
 		m.addExecution(profile.ID, executionCopy{path: path, cleanup: cleanup})

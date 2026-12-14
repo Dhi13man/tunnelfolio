@@ -18,21 +18,44 @@ Expected service output is `active`. Query `/healthz` through the authenticated 
 
 Query `/api/status` through that proxy before connecting, switching, upgrading, or rolling back. The response distinguishes disconnected, transitional, active, failed, conflict, and unavailable-observation states. A WireGuard interface without a recent handshake is active but has no handshake evidence; do not report it as a proved working tunnel.
 
+## Full-tunnel routing
+
+Keep console access or a second management session open during activation.
+Install iproute2 and nftables. Disconnect an older automatic tunnel before
+upgrading. Remove competing policy scripts and timers while disconnected.
+
+For automatic full-tunnel WireGuard profiles, Tunnelfolio sets Table off
+and the transport mark in a private execution copy. Explicit off and numeric
+tables and split WireGuard profiles retain their existing routing.
+OpenVPN runs with route-noexec and the same transport mark. The manager
+checks the negotiated device, local options and pushed routes before
+opening traffic. Use literal network routes through the tunnel. Ambiguous
+pushes and unsupported gateways fail closed. Reconnect after a renegotiation
+that changes the tunnel or pushes new routes.
+
+To send a service directly over the physical connection, give it a dedicated
+local account. Put one account name per line in `/etc/tunnelfolio/bypass.conf`
+(root-owned, mode 0600 in a root-only directory). Blank lines and whole-line
+comments starting with `#` are ignored. An absent file means no exceptions.
+Use at most 100 distinct non-root UIDs and 8192 bytes. Reconnect to apply edits.
+Every process running as an exempt account gets direct access.
+
+Both address families reserve priorities 10000–10099 for sorted UIDs.
+Priorities 10100–10103 select marked transport, non-default main routes,
+table 51820 and finally unreachable. The mark is 51820. Leave earlier
+native Tailscale control and peer rules in place without an exit default.
+Check `ip -4 rule` and `ip -6 rule`. Verify the source with `ip route get`
+and the service UID. Test DNS, handshakes and off-host access before enabling restore.
+
+The nftables inet table `tunnelfolio` closes output and forwarding while
+routes change. It admits the tunnel by interface index. Exceptions cover
+loopback, local private links, network configuration, native tailnet access,
+encrypted transport and declared local accounts. Forwarded packets do not
+inherit account exceptions. Loss of a route, link or process does not release
+the guard. This is not a boot firewall. An intentional disconnect or a
+successful switch to split routing restores ordinary host access.
+
 ## Preserve remote management when routing through a profile
-
-Before activating a full-tunnel profile on a remotely administered host,
-confirm an independent management path or local console access. `wg-quick`
-can install a default-route policy rule ahead of another VPN's bypass rule.
-If the selected peer stops responding, that rule can also strand the
-management VPN's coordination traffic. An active WireGuard interface alone
-does not prove that its peer can carry traffic.
-
-Inspect IPv4 and IPv6 policy rules, the route used by the management agent,
-DNS resolution, a recent tunnel handshake, and management access from a
-second device. If a dedicated management bypass is required, configure and
-test it in the host's network policy before enabling startup restoration.
-Keep application traffic subject to the intended profile policy; do not
-silently fall back to an unprotected uplink when its peer fails.
 
 After restarting either VPN daemon, repeat the off-host access check. If a
 systemd unit starts a management proxy with a CLI such as `tailscale serve`,
@@ -208,7 +231,7 @@ UI before disconnecting and rolling back.
 
 The absence check fails closed if systemd state, the control group, `wg`, or a managed interface cannot be inspected. Stopping the daemon alone is insufficient because WireGuard interfaces survive manager shutdown.
 
-If the API is unavailable, use local console access. Stop the service first so systemd cleans its OpenVPN control group. For WireGuard, map the exact active interface name to one file under `/var/lib/tunnelfolio/library/wireguard/<stable-id>/`, run `wg-quick down` with that file, then rerun `check-disconnected`. Do not stop an interface that does not map uniquely to one managed object.
+If the API is unavailable, use console access to restore the matching daemon and disconnect through it. Keep the private routing.json ownership record with its state directory. The installer rejects residual ownership. Do not run wg-quick on the automatic library copy or flush global rules.
 
 ## Uninstall
 

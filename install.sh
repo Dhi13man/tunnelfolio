@@ -128,6 +128,10 @@ check_managed_resources_absent() {
 	catalog_present=false
 	if path_exists "$statedir"; then
 		check_private_directory "$statedir" "Tunnelfolio state root"
+		if path_exists "$statedir/routing.json"; then
+			echo "routing policy still owned: disconnect through Tunnelfolio before replacement" >&2
+			return 1
+		fi
 		check_optional_private_directory "$statedir/library" "Tunnelfolio library root"
 		if path_exists "$statedir/library/wireguard"; then
 			catalog_present=true

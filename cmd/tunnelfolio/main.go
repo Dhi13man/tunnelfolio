@@ -54,7 +54,14 @@ func run(ctx context.Context, options options) error {
 	defer store.Close()
 
 	backends, wireGuardObserver, wireGuardRunner := buildBackends()
-	managed, err := manager.New(manager.Options{Store: store, Backends: backends, ReadOnly: options.readOnly})
+	var policy *manager.Policy
+	if !options.readOnly {
+		policy, err = manager.OpenPolicy(options.stateDir)
+		if err != nil {
+			return err
+		}
+	}
+	managed, err := manager.New(manager.Options{Policy: policy, Store: store, Backends: backends, ReadOnly: options.readOnly})
 	if err != nil {
 		return err
 	}
