@@ -62,6 +62,7 @@ type openVPNProcess struct {
 	done            chan struct{}
 	ready           chan struct{}
 	readyOnce       sync.Once
+	push, device    string
 	reader          *os.File
 
 	mu         sync.Mutex
@@ -303,6 +304,23 @@ func (b *OpenVPNBackend) drainDiagnostics(proc *openVPNProcess) {
 				break
 			}
 			readinessLine = append(readinessLine, chunk[:newline]...)
+			line := strings.TrimSuffix(string(readinessLine), "\r")
+			if strings.HasPrefix(line, "PUSH: Received control message: 'PUSH_REPLY,") || strings.HasPrefix(line, "TUN/TAP device ") {
+				if channelClosed(proc.ready) {
+					_ = proc.cmd.Process.Kill()
+					return
+				}
+				if raw, ok := strings.CutPrefix(line, "PUSH: Received control message: 'PUSH_REPLY,"); ok {
+					if proc.push != "" || strings.Contains(raw, "push-continuation") || !strings.HasSuffix(raw, "'") {
+						_ = proc.cmd.Process.Kill()
+						return
+					} else {
+						proc.push = strings.TrimSuffix(raw, "'")
+					}
+				} else if dev, ok := strings.CutSuffix(strings.TrimPrefix(line, "TUN/TAP device "), " opened"); ok {
+					proc.device = dev
+				}
+			}
 			if string(bytes.TrimSuffix(readinessLine, []byte{'\r'})) == openVPNReadyMarker {
 				proc.readyOnce.Do(func() { close(proc.ready) })
 			}

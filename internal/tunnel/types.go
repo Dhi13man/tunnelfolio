@@ -26,6 +26,7 @@ type Profile struct {
 	Identifier               string
 	Path                     string
 	WireGuardPublicKeySHA256 string
+	ManagedWireGuardRoutes   bool
 }
 
 type Observation struct {

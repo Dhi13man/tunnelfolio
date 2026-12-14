@@ -55,7 +55,9 @@ var openVPNDeniedDirectives = map[string]string{
 	"verb": "diagnostic overrides", "writepid": "process ownership changes",
 }
 
-func ValidateOpenVPNImport(data []byte) error {
+func ValidateOpenVPNImport(data []byte) error { return parseOpenVPN(data, nil) }
+
+func parseOpenVPN(data []byte, collect func([]string)) error {
 	if len(data) == 0 || len(data) > MaxProfileBytes || !utf8.Valid(data) {
 		return &PolicyError{Code: "invalid_encoding", Message: "OpenVPN profile must be non-empty UTF-8 text no larger than 1 MiB"}
 	}
@@ -115,6 +117,11 @@ func ValidateOpenVPNImport(data []byte) error {
 					directive, err := validateOpenVPNDirective(logical, lineNumber)
 					if err != nil {
 						return err
+					}
+					if collect != nil && directive != "" {
+						tokens, _ := tokenizeOpenVPNLine(logical)
+						tokens[0] = directive
+						collect(tokens)
 					}
 					seenClient = seenClient || directive == "client" || directive == "tls-client"
 					seenRemote = seenRemote || directive == "remote"

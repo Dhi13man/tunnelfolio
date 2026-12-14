@@ -40,11 +40,11 @@ The v0.2 interface, shown with synthetic profiles.
 - Manual startup by default, with opt-in restoration of the last desired profile.
 - Read-only inventory mode and per-protocol tooling availability reporting.
 
-Tunnelfolio is not a VPN server, provider account client, subscription service, profile downloader, key generator, kill switch, multi-tunnel router, or multi-host controller. It does not claim leak-free switching. Import rejects OpenVPN companion files, interactive credentials, scripts, plugins, and external references, plus WireGuard hooks and `SaveConfig`.
+Tunnelfolio is not a VPN server, provider account client, subscription service, profile downloader, key generator, multi-tunnel router, or multi-host controller. [Managed full tunnels](docs/operations.md#full-tunnel-routing) block ordinary internet traffic on tunnel loss. An explicit disconnect restores direct routing. Import rejects OpenVPN companion files, interactive credentials, scripts, plugins, and external references, plus WireGuard hooks and `SaveConfig`.
 
 ## Requirements
 
-- Linux with systemd.
+- Linux with systemd. Managed full tunnels and OpenVPN negotiation require iproute2 and nftables.
 - Go 1.27 to build from source, or a supported release archive.
 - `openvpn` for OpenVPN profiles.
 - `wg` and `wg-quick` for WireGuard profiles.

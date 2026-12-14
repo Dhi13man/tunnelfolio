@@ -5,7 +5,7 @@ set -eu
 	echo "network namespace test must run as root" >&2
 	exit 1
 }
-for command in go ip wg wg-quick openvpn openssl curl jq pgrep sed; do
+for command in go ip nft ping setpriv python3 wg wg-quick openvpn openssl curl jq pgrep sed; do
 	command -v "$command" >/dev/null 2>&1 || {
 		echo "missing test command: $command" >&2
 		exit 1
@@ -21,6 +21,8 @@ namespace=tunnelfolio-ci-$$
 fixture=/run/$namespace
 binary=/tmp/$namespace
 netns_config=/etc/netns/$namespace
+probes=
+created_config=false
 manager_pid=
 openvpn_server_pid=
 wireguard_object=
@@ -41,6 +43,7 @@ wireguard_quick_path() {
 
 cleanup() {
 	status=$?
+	for pid in $probes; do kill "$pid" 2>/dev/null || true; done
 	if [ "$status" -ne 0 ]; then
 		for log in "$fixture/server.log" "$fixture/openvpn-server.log"; do
 			if [ -f "$log" ]; then
@@ -79,6 +82,9 @@ cleanup() {
 	[ -z "$wireguard_identifier" ] || rm -f "/etc/wireguard/$wireguard_identifier.conf"
 	[ -z "$wireguard_second_identifier" ] || rm -f "/etc/wireguard/$wireguard_second_identifier.conf"
 	[ -z "$broken_identifier" ] || rm -f "/etc/wireguard/$broken_identifier.conf"
+	ip netns delete "$namespace-client" 2>/dev/null || true
+	ip netns delete "$namespace-wan" 2>/dev/null || true
+	if [ "$created_config" = true ]; then rmdir /etc/tunnelfolio; fi
 	ip netns delete "$namespace" 2>/dev/null || true
 	[ ! -e "$fixture" ] || find "$fixture" -depth -delete
 	[ ! -e "$binary" ] || find "$binary" -delete
@@ -88,6 +94,13 @@ cleanup() {
 trap cleanup EXIT HUP INT TERM
 
 install -d -m 0700 "$fixture" "$fixture/certs" "$fixture/state" "$netns_config"
+if [ ! -d /etc/tunnelfolio ]; then
+	install -d -m 0700 /etc/tunnelfolio
+	created_config=true
+fi
+install -d -m 0700 "$netns_config/tunnelfolio"
+printf 'bin\ndaemon\n' > "$netns_config/tunnelfolio/bypass.conf"
+chmod 0600 "$netns_config/tunnelfolio/bypass.conf"
 printf 'nameserver 192.0.2.53\n' > "$netns_config/resolv.conf"
 chmod 0600 "$netns_config/resolv.conf"
 proxy_token=tunnelfolio-test-proxy-token-value
@@ -168,7 +181,10 @@ done
 	cat "$fixture/certs/client.key"
 	printf '%s\n' '</key>'
 } > "$fixture/null.ovpn"
-sed 's/^dev tunclient$/dev tunsecond/' "$fixture/null.ovpn" > "$fixture/second.ovpn"
+sed 's/^dev tunclient$/dev tunsecond/; /^client$/a\
+route-nopull\
+redirect-gateway def1
+' "$fixture/null.ovpn" > "$fixture/second.ovpn"
 cat > "$fixture/openvpn-server.conf" <<EOF
 dev tunserver
 disable-dco
@@ -178,6 +194,7 @@ port 11940
 topology subnet
 server 10.8.0.0 255.255.255.0
 tls-server
+push "redirect-gateway def1"
 ca $fixture/certs/ca.crt
 cert $fixture/certs/server.crt
 key $fixture/certs/server.key
@@ -190,6 +207,45 @@ chmod 0600 "$fixture/"*.conf "$fixture/"*.ovpn "$fixture/certs/"* "$fixture/open
 (cd "$source_root" && go build -trimpath -o "$binary" ./cmd/tunnelfolio)
 ip netns add "$namespace"
 ip netns exec "$namespace" ip link set lo up
+ns() { ip netns exec "$namespace" "$@"; }
+ip netns add "$namespace-wan"
+wan() { ip netns exec "$namespace-wan" "$@"; }
+ns ip link add uplink type veth peer name router netns "$namespace-wan"
+ns ip link set uplink up
+wan ip link set router up
+wan ip link set lo up
+ns ip addr add 192.0.2.10/24 dev uplink
+wan ip addr add 192.0.2.254/24 dev router
+wan ip addr add 203.0.113.10/32 dev lo
+ns ip route add default via 192.0.2.254
+ns ip -6 addr add 2001:db8:1::10/64 dev uplink nodad
+wan ip -6 addr add 2001:db8:1::fe/64 dev router nodad
+wan ip -6 addr add 2001:db8:2::1/128 dev lo nodad
+ns ip -6 route add default via 2001:db8:1::fe
+ip netns add "$namespace-client"
+client() { ip netns exec "$namespace-client" "$@"; }
+ns ip link add lan type veth peer name peer netns "$namespace-client"
+ns ip link set lan up
+ns ip addr add 10.23.0.1/24 dev lan
+client ip link set peer up
+client ip addr add 10.23.0.2/24 dev peer
+client ip route add default via 10.23.0.1
+wan ip route add 10.23.0.0/24 via 192.0.2.10
+ns sh -c 'echo 1 > /proc/sys/net/ipv4/ip_forward'
+client ping -c 1 -W 1 203.0.113.10 >/dev/null
+ns ip link add tailscale0 type dummy
+ns ip link set tailscale0 up
+ns ip route add table 52 100.100.100.100 dev tailscale0
+ns ip -6 route add table 52 fd7a:115c:a1e0::53 dev tailscale0
+ns ip -6 route add table 52 fd7a:115c:a1e0::/48 dev tailscale0
+for family in -4 -6; do
+	ns ip "$family" rule add pref 5210 fwmark 0x80000/0xff0000 lookup main
+	ns ip "$family" rule add pref 5230 fwmark 0x80000/0xff0000 lookup default
+	ns ip "$family" rule add pref 5250 fwmark 0x80000/0xff0000 unreachable
+	ns ip "$family" rule add pref 5270 lookup 52
+done
+ns ping -c 1 -W 1 203.0.113.10 >/dev/null
+ns ping -6 -c 1 -W 1 2001:db8:2::1 >/dev/null
 ip netns exec "$namespace" openvpn --config "$fixture/openvpn-server.conf" \
 	>"$fixture/openvpn-server.log" 2>&1 &
 openvpn_server_pid=$!
@@ -417,6 +473,95 @@ jq -e \
 	'length == 5 and any(.id == $wg) and any(.id == $wg_second) and any(.id == $ovpn) and any(.id == $ovpn_second) and any(.id == $broken)' \
 	"$fixture/profiles.json" >/dev/null
 
+sed -e 's/^Table = off/Table = auto/' -e 's|^AllowedIPs = .*|AllowedIPs = 0.0.0.0/0, ::0/0|' \
+	-e 's|^Address = .*|Address = 10.42.0.1/32, fd42::1/128|' \
+	-e "s|^PrivateKey = .*|PrivateKey = $(wg genkey)|" "$fixture/wgtest.conf" > "$fixture/full.conf"
+import_profile "$fixture/full.conf" full.conf "$fixture/import-full.json"
+full_id=$(jq -r '.records[0].profile.id' "$fixture/import-full.json")
+full_dev=$(jq -r '.records[0].profile.identifier' "$fixture/import-full.json")
+ns ip -6 rule add pref 10102 lookup main
+if request POST /api/connect "{\"profile\":\"$full_id\"}" >/dev/null 2>&1; then exit 1; fi
+ns ip -6 rule del pref 10102 lookup main
+{ ns ip -4 rule; ns ip -6 rule; } > "$fixture/original"
+# Count plaintext at the receiver, including packets whose replies never arrive.
+wan nft add table inet probe
+wan nft 'add chain inet probe incoming { type filter hook input priority filter; }'
+wan nft add rule inet probe incoming udp dport 41515 counter
+cat > "$fixture/stream.py" <<'PYTHON'
+import socket, sys, time
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+if len(sys.argv) > 1:
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, b'uplink')
+s.connect(('203.0.113.10', 41515))
+while True:
+    try:
+        s.send(b'test')
+    except OSError:
+        pass
+    time.sleep(.01)
+PYTHON
+for mode in existing bound forwarded; do
+	case "$mode" in
+	existing) ip netns exec "$namespace" python3 "$fixture/stream.py" & ;;
+	bound) ip netns exec "$namespace" python3 "$fixture/stream.py" bound & ;;
+	forwarded) ip netns exec "$namespace-client" python3 "$fixture/stream.py" & ;;
+	esac
+	probes="$probes $!"
+done
+packets() { wan nft list chain inet probe incoming | awk '/counter packets/ {print $6}'; }
+sleep 0.4
+test "$(packets)" -gt 0
+for cycle in 1 2 3; do
+	request POST /api/connect "{\"profile\":\"$full_id\"}" > "$fixture/connect-full.json"
+	before=$(packets)
+	{ ns ip -4 rule; ns ip -6 rule; } > "$fixture/rules-$cycle"
+	cmp "$fixture/rules-1" "$fixture/rules-$cycle"
+	for account in bin daemon; do
+		uid=$(id -u "$account")
+		ns ip route get 203.0.113.10 uid "$uid" | grep -F 'dev uplink src 192.0.2.10'
+		ns ip -6 route get 2001:db8:2::1 uid "$uid" | grep -F 'dev uplink'
+	done
+	ns ip route get 203.0.113.10 | grep -F "dev $full_dev"
+	ns ip -6 route get 2001:db8:2::1 | grep -F "dev $full_dev"
+	ns ip route get 100.100.100.100 | grep -F 'dev tailscale0'
+	ns ip route get 203.0.113.10 mark 51820 | grep -F 'dev uplink'
+	ns ip route get 203.0.113.10 mark 0x80000 | grep -F 'dev uplink'
+	ns setpriv --reuid=bin --regid=bin --clear-groups ping -c 1 -W 1 203.0.113.10 >/dev/null
+	if [ "$cycle" = 1 ]; then
+		crash_manager
+		start_manager
+		wait_for_lifecycle "$fixture/status-full-restarted.json" active
+	fi
+	ns ip route add 203.0.113.10 via 192.0.2.254
+	if [ "$cycle" = 2 ]; then
+		printf 'root\n' > "$netns_config/tunnelfolio/bypass.conf"
+		if request POST /api/connect "{\"profile\":\"$openvpn_id\"}" >/dev/null 2>&1; then exit 1; fi
+		ns ip link show "$full_dev" >/dev/null
+		printf 'daemon\nbin\n' > "$netns_config/tunnelfolio/bypass.conf"
+		request POST /api/connect "{\"profile\":\"$openvpn_id\"}" > "$fixture/switch-full-openvpn.json"
+		request POST /api/connect "{\"profile\":\"$full_id\"}" > "$fixture/switch-full-wireguard.json"
+	fi
+	if ns ping -c 1 -W 1 203.0.113.10 >/dev/null; then echo 'physical leak' >&2; exit 1; fi
+	if client ping -c 1 -W 1 203.0.113.10 >/dev/null; then echo 'forward leak' >&2; exit 1; fi
+	ns ip route del 203.0.113.10
+	if [ "$cycle" = 3 ]; then
+		ns ip -6 route del default table 51820
+		if ns ip -6 route get 2001:db8:2::1 2>/dev/null; then exit 1; fi
+		ns ip link del "$full_dev"
+		if ns ip route get 203.0.113.10 2>/dev/null; then exit 1; fi
+		ns ip route get 203.0.113.10 uid "$(id -u bin)" | grep -F 'dev uplink'
+	fi
+	for pid in $probes; do kill -0 "$pid"; done
+	test "$(packets)" = "$before"
+	request POST /api/disconnect > "$fixture/disconnect-full.json"
+	{ ns ip -4 rule; ns ip -6 rule; } > "$fixture/restored"
+	cmp "$fixture/original" "$fixture/restored"
+	if ns nft list table inet tunnelfolio 2>/dev/null; then exit 1; fi
+	ns ping -c 1 -W 1 203.0.113.10 >/dev/null
+done
+for pid in $probes; do kill "$pid"; wait "$pid" 2>/dev/null || true; done
+probes=
+
 request POST /api/connect "{\"profile\":\"$wireguard_id\"}" > "$fixture/connect-wg.json"
 ip netns exec "$namespace" ip link show "$wireguard_identifier" >/dev/null
 request POST /api/connect "{\"profile\":\"$wireguard_second_id\"}" > "$fixture/switch-wg.json"
@@ -445,6 +590,8 @@ fi
 request GET /api/status > "$fixture/status-openvpn.json"
 jq -e --arg id "$openvpn_id" '.connected == true and .profile.id == $id' "$fixture/status-openvpn.json" >/dev/null
 ip netns exec "$namespace" ip link show tunclient >/dev/null
+ns ip route get 203.0.113.10 | grep -F 'table 51820'
+ns ip route get 203.0.113.10 uid "$(id -u bin)" | grep -F 'dev uplink'
 test "$(openvpn_client_pids | wc -l)" -eq 1
 request POST /api/connect "{\"profile\":\"$openvpn_second_id\"}" > "$fixture/switch-openvpn.json"
 if ip netns exec "$namespace" ip link show tunclient >/dev/null 2>&1; then
@@ -452,6 +599,8 @@ if ip netns exec "$namespace" ip link show tunclient >/dev/null 2>&1; then
 	exit 1
 fi
 ip netns exec "$namespace" ip link show tunsecond >/dev/null
+ns ip route get 203.0.113.10 | grep -F 'table 51820'
+ns ip route get 203.0.113.10 uid "$(id -u bin)" | grep -F 'dev uplink'
 test "$(openvpn_client_pids | wc -l)" -eq 1
 request GET /api/status > "$fixture/status-openvpn-second.json"
 jq -e --arg id "$openvpn_second_id" '.lifecycle == "active" and .connected == true and .profile.id == $id' \
@@ -460,7 +609,7 @@ jq -e --arg id "$openvpn_second_id" '.lifecycle == "active" and .connected == tr
 crash_manager
 wait_for_openvpn_absence tunsecond
 start_manager
-wait_for_lifecycle "$fixture/status-openvpn-restarted.json" disconnected
+wait_for_lifecycle "$fixture/status-openvpn-restarted.json" failed
 jq -e '.connected == false and .observation_available == true' "$fixture/status-openvpn-restarted.json" >/dev/null
 jq -e --arg id "$openvpn_second_id" \
 	'.startup_mode == "manual" and .desired_profile == $id' "$fixture/state/manifest.json" >/dev/null
