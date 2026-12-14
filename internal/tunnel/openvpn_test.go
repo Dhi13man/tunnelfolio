@@ -92,7 +92,7 @@ func TestOpenVPNBackendIdentityCaptureFailureCleansNewSession(t *testing.T) {
 		leaderPID = pid
 		deadline := time.Now().Add(time.Second)
 		for time.Now().Before(deadline) {
-			if _, err := os.Stat(childPIDFile); err == nil {
+			if data, err := os.ReadFile(childPIDFile); err == nil && len(data) > 0 {
 				break
 			}
 			// test-audit: allow=FIXED_SLEEP reason="bounded polling waits for child publication and success still requires the file" owner="Dhi13man" expires=2027-09-02
