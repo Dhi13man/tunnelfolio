@@ -104,11 +104,14 @@ func WireExecution(ctx context.Context, data []byte, up bool) ([]byte, error) {
 			if err != nil {
 				return nil, err
 			}
+			if _, err := netip.ParseAddr(host); err == nil {
+				continue
+			}
 			ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 			if err != nil || len(ips) == 0 {
 				return nil, errors.New("cannot resolve WireGuard endpoint")
 			}
-			lines[i] = "Endpoint = " + net.JoinHostPort(ips[0].String(), port)
+			lines[i] = "Endpoint = " + net.JoinHostPort(ips[0].Unmap().String(), port)
 		}
 	}
 	return []byte(strings.Join(lines, "\n")), nil
@@ -142,7 +145,7 @@ func OpenExecution(ctx context.Context, data []byte) ([]byte, error) {
 				return nil, errors.New("invalid remote option")
 			}
 		}
-		args[1] = ips[0].String()
+		args[1] = ips[0].Unmap().String()
 		lines[i] = strings.Join(args, " ")
 	}
 	return []byte(strings.Join(lines, "\n") + "\nroute-noexec\nmark 51820\n"), nil

@@ -619,6 +619,7 @@ func (m *Manager) activate(ctx context.Context, backend tunnel.Backend, profile 
 		return err
 	}
 	ovpn := profile.Protocol == profiles.ProtocolOpenVPN
+	runtime.ManagedWireGuardRoutes = !ovpn && r.Full()
 	if ovpn || r.Full() {
 		prepared, ok := p.prepared[profile.ID]
 		if !ok {

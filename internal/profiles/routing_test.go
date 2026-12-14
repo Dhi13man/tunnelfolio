@@ -29,7 +29,7 @@ func TestWireRoutes(t *testing.T) {
 		}
 		for _, up := range []bool{true, false} {
 			b, err := WireExecution(context.Background(), []byte(data), up)
-			if err != nil || strings.Count(string(b), "Table") != 1 || !strings.Contains(string(b), "Table = off\nFwMark = 51820") {
+			if err != nil || !strings.Contains(string(b), "Endpoint = 192.0.2.1:1234") || strings.Count(string(b), "Table") != 1 || !strings.Contains(string(b), "Table = off\nFwMark = 51820") {
 				t.Fatalf("execution: %q %v", b, err)
 			}
 		}

@@ -96,6 +96,10 @@ func (b *WireGuardBackend) Start(ctx context.Context, profile Profile) error {
 		return fmt.Errorf("%w: WireGuard runtime name is already present", ErrIdentityConflict)
 	}
 	quickPath := wgQuickConfigPath(profile)
+	if profile.ManagedWireGuardRoutes && quickPath != profile.Path {
+		// Down stages its own verified copy, which need not repeat DNS resolution.
+		defer removeStagedWireGuardConfig(profile)
+	}
 	if _, err := b.runner.Run(ctx, "wg-quick", "up", quickPath); err != nil {
 		return b.cleanupFailedStart(profile, fmt.Errorf("start WireGuard profile %s: %w", profile.ID, err))
 	}
