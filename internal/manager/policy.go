@@ -252,6 +252,8 @@ add chain inet tunnelfolio restore { type filter hook prerouting priority mangle
 add rule inet tunnelfolio save meta l4proto udp meta mark 51820 ct mark set meta mark
 add rule inet tunnelfolio restore meta l4proto udp ct mark 51820 meta mark set ct mark
 add rule inet tunnelfolio out oifname "lo" accept
+add rule inet tunnelfolio out meta oifkind "bridge" meta nfproto ipv4 ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 } accept
+add rule inet tunnelfolio out meta oifkind "bridge" meta nfproto ipv6 ip6 daddr { fc00::/7, fe80::/10 } accept
 add rule inet tunnelfolio out meta mark 51820 accept
 add rule inet tunnelfolio out udp sport 68 udp dport 67 accept
 add rule inet tunnelfolio out udp sport 546 udp dport 547 accept

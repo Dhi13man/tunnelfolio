@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- Keep the host able to reach local container bridges while the full-tunnel
+  guard is active. The guard listed interfaces once, so a bridge created later
+  (for example after Docker starts) was dropped, which broke published
+  container ports on loopback. Output to any bridge is now admitted for private
+  and link-local destinations only.
+
 ## [0.2.5] - 2026-11-23
 
 ### Fixed
