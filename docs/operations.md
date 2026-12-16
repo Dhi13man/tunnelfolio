@@ -49,8 +49,9 @@ and the service UID. Test DNS, handshakes and off-host access before enabling re
 
 The nftables inet table `tunnelfolio` closes output and forwarding while
 routes change. It admits the tunnel by interface index. Exceptions cover
-loopback, local private links, network configuration, native tailnet access,
-encrypted transport and declared local accounts. Forwarded packets do not
+loopback, local private links, bridges (such as container networks, including
+ones created after the guard) for private destinations, network configuration,
+native tailnet access, encrypted transport and declared local accounts. Forwarded packets do not
 inherit account exceptions. Loss of a route, link or process does not release
 the guard. This is not a boot firewall. An intentional disconnect or a
 successful switch to split routing restores ordinary host access.
