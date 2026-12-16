@@ -536,6 +536,7 @@ for cycle in 1 2 3; do
 	client ip link set tfbr0c up
 	client ip addr add 172.31.99.2/24 dev tfbr0c
 	ns ping -c 1 -W 1 172.31.99.2 >/dev/null
+	ns ip link del tfbr0p
 	ns ip link del tfbr0
 	if [ "$cycle" = 1 ]; then
 		crash_manager
