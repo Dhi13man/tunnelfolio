@@ -82,6 +82,7 @@ cleanup() {
 	[ -z "$wireguard_identifier" ] || rm -f "/etc/wireguard/$wireguard_identifier.conf"
 	[ -z "$wireguard_second_identifier" ] || rm -f "/etc/wireguard/$wireguard_second_identifier.conf"
 	[ -z "$broken_identifier" ] || rm -f "/etc/wireguard/$broken_identifier.conf"
+	ip netns delete "$namespace-ctr" 2>/dev/null || true
 	ip netns delete "$namespace-client" 2>/dev/null || true
 	ip netns delete "$namespace-wan" 2>/dev/null || true
 	if [ "$created_config" = true ]; then rmdir /etc/tunnelfolio; fi
@@ -527,17 +528,24 @@ for cycle in 1 2 3; do
 	ns ip route get 203.0.113.10 mark 51820 | grep -F 'dev uplink'
 	ns ip route get 203.0.113.10 mark 0x80000 | grep -F 'dev uplink'
 	ns setpriv --reuid=bin --regid=bin --clear-groups ping -c 1 -W 1 203.0.113.10 >/dev/null
-	# A bridge created after the guard was applied (a container runtime starting late) must stay reachable from the host.
+	# A bridge created after the guard was applied (a container runtime starting late) must stay reachable from the host,
+	# and from forwarded LAN clients.
+	ip netns add "$namespace-ctr"
+	ctr() { ip netns exec "$namespace-ctr" "$@"; }
 	ns ip link add tfbr0 type bridge
 	ns ip addr add 172.31.99.1/24 dev tfbr0
 	ns ip link set tfbr0 up
-	ns ip link add tfbr0p type veth peer name tfbr0c netns "$namespace-client"
+	ns ip link add tfbr0p type veth peer name tfbr0c netns "$namespace-ctr"
 	ns ip link set tfbr0p master tfbr0 up
-	client ip link set tfbr0c up
-	client ip addr add 172.31.99.2/24 dev tfbr0c
+	ctr ip link set lo up
+	ctr ip link set tfbr0c up
+	ctr ip addr add 172.31.99.2/24 dev tfbr0c
+	ctr ip route add default via 172.31.99.1
 	ns ping -c 1 -W 1 172.31.99.2 >/dev/null
+	client ping -c 1 -W 1 172.31.99.2 >/dev/null
 	ns ip link del tfbr0p
 	ns ip link del tfbr0
+	ip netns del "$namespace-ctr"
 	if [ "$cycle" = 1 ]; then
 		crash_manager
 		start_manager
